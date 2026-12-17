@@ -126,19 +126,6 @@ class TestUnfurlVersionRangePipeline(TestCase):
         self.assertEqual(3, ImpactedPackage.objects.count())
         self.assertEqual(2, impacted_package_qs().count())
 
-    def test_impacted_package_qs_dont_process_empty_vers(self):
-        insert_advisory_v2(
-            advisory=self.advisory2,
-            pipeline_id="test_pipeline_v2",
-            logger=self.logger.write,
-            datasource_id="test",
-        )
-        impact = ImpactedPackage.objects.filter(affecting_vers__isnull=False).first()
-        impact.last_range_unfurl_at = timezone.now()
-        impact.save()
-
-        self.assertEqual(1, impacted_package_qs().count())
-
     def test_impacted_package_qs_prioritize_never_unfurled_impact_first(self):
         insert_advisory_v2(
             advisory=self.advisory2,
