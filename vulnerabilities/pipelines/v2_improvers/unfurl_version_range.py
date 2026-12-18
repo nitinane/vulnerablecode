@@ -20,6 +20,7 @@ from fetchcode.package_versions import SUPPORTED_ECOSYSTEMS as FETCHCODE_SUPPORT
 from packageurl import PackageURL
 from univers.version_range import RANGE_CLASS_BY_SCHEMES
 from univers.version_range import VersionRange
+from univers.versions import InvalidVersion
 
 from vulnerabilities.models import ImpactedPackage
 from vulnerabilities.models import ImpactedPackageAffecting
@@ -130,19 +131,21 @@ def get_affected_purls(versions, impact, logger):
     affecting_version_range = VersionRange.from_string(impact.affecting_vers)
     version_class = affecting_version_range.version_class
 
-    try:
-        if not versions:
-            return []
-        versions = [version_class(v) for v in versions]
-    except Exception as e:
-        logger(
-            f"Error while parsing versions for {impact.base_purl!s}: {e!r} \n {traceback_format_exc()}",
-            level=logging.ERROR,
-        )
-        return
-
     affected_purls = []
-    for version in versions:
+    skipped = 0
+    for raw_version in versions or ():
+        try:
+            version = version_class(raw_version)
+        except InvalidVersion:
+            skipped += 1
+            continue
+        except Exception as e:
+            logger(
+                f"Error while parsing versions for {impact.base_purl!s}: {e!r} \n {traceback_format_exc()}",
+                level=logging.ERROR,
+            )
+            return
+
         try:
             if version in affecting_version_range:
                 affected_purls.append(
@@ -159,6 +162,11 @@ def get_affected_purls(versions, impact, logger):
                 ),
                 level=logging.ERROR,
             )
+    if skipped:
+        logger(
+            f"Skipped {skipped} invalid versions for {impact.base_purl}",
+            level=logging.WARNING,
+        )
     return affected_purls
 
 

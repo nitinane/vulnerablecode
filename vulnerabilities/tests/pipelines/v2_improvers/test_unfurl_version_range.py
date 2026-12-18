@@ -7,10 +7,12 @@
 # See https://aboutcode.org for more information about nexB OSS projects.
 #
 
-
+import logging
 from datetime import datetime
 from datetime import timedelta
+from unittest.mock import Mock
 from unittest.mock import patch
+
 
 from django.test import TestCase
 from django.utils import timezone
@@ -24,6 +26,7 @@ from vulnerabilities.models import AdvisoryV2
 from vulnerabilities.models import ImpactedPackage
 from vulnerabilities.models import PackageV2
 from vulnerabilities.pipelines.v2_improvers.unfurl_version_range import UnfurlVersionRangePipeline
+from vulnerabilities.pipelines.v2_improvers.unfurl_version_range import get_affected_purls
 from vulnerabilities.pipelines.v2_improvers.unfurl_version_range import impacted_package_qs
 from vulnerabilities.pipes.advisory import insert_advisory_v2
 from vulnerabilities.tests.pipelines import TestLogger
@@ -92,6 +95,111 @@ class TestUnfurlVersionRangePipeline(TestCase):
             date_published=datetime.now() - timedelta(days=10),
             url="https://example.com/advisory",
         )
+
+    def _create_pypi_impact(self):
+        advisory = AdvisoryDataV2(
+            summary="Test PyPI version range expansion",
+            aliases=[],
+            references=[],
+            severities=[],
+            weaknesses=[],
+            affected_packages=[
+                AffectedPackageV2(
+                    package=PackageURL.from_string("pkg:pypi/paramiko"),
+                    affected_version_range=VersionRange.from_string("vers:pypi/>1.5.0|<2.0.9"),
+                    fixed_version_range=VersionRange.from_string("vers:pypi/2.0.9"),
+                    introduced_by_commit_patches=[],
+                    fixed_by_commit_patches=[],
+                ),
+            ],
+            patches=[],
+            advisory_id="TEST-PYPI-001",
+            date_published=timezone.now() - timedelta(days=10),
+            url="https://example.com/pypi-advisory",
+        )
+        insert_advisory_v2(
+            advisory=advisory,
+            pipeline_id="test_pipeline_v2",
+            logger=self.logger.write,
+            datasource_id="test",
+        )
+        return ImpactedPackage.objects.get(base_purl="pkg:pypi/paramiko")
+
+    @patch("vulnerabilities.pipelines.v2_improvers.unfurl_version_range.get_purl_versions")
+    def test_unfurl_persists_valid_versions_and_avoids_duplicates(self, mock_fetch):
+        impact = self._create_pypi_impact()
+        mock_fetch.return_value = {
+            "1.5.1",
+            "0.1-bulbasaur",
+            "2.0.0",
+            "2.0.9",
+        }
+
+        self.assertFalse(impact.affecting_packages.exists())
+
+        UnfurlVersionRangePipeline().execute()
+        impact.refresh_from_db()
+
+        self.assertCountEqual(
+            impact.affecting_packages.values_list("version", flat=True),
+            ["1.5.1", "2.0.0"],
+        )
+        self.assertCountEqual(
+            impact.fixed_by_packages.values_list("version", flat=True),
+            ["2.0.9"],
+        )
+        self.assertIsNotNone(impact.last_range_unfurl_at)
+        self.assertIsNotNone(impact.last_successful_range_unfurl_at)
+
+        # Make the impact eligible for another expansion run.
+        impact.last_range_unfurl_at = timezone.now() - timedelta(days=3)
+        impact.save(update_fields=["last_range_unfurl_at"])
+
+        UnfurlVersionRangePipeline().execute()
+        impact.refresh_from_db()
+
+        self.assertEqual(mock_fetch.call_count, 2)
+        self.assertCountEqual(
+            impact.affecting_packages.values_list("version", flat=True),
+            ["1.5.1", "2.0.0"],
+        )
+
+    @patch("vulnerabilities.pipelines.v2_improvers.unfurl_version_range.get_purl_versions")
+    def test_unfurl_invalid_versions_do_not_mark_success(self, mock_fetch):
+        impact = self._create_pypi_impact()
+        mock_fetch.return_value = {"0.1-bulbasaur", "0.9-eevee"}
+
+        self.assertIsNone(impact.last_successful_range_unfurl_at)
+
+        UnfurlVersionRangePipeline().execute()
+        impact.refresh_from_db()
+
+        mock_fetch.assert_called_once()
+        self.assertFalse(impact.affecting_packages.exists())
+        self.assertIsNotNone(impact.last_range_unfurl_at)
+        self.assertIsNone(impact.last_successful_range_unfurl_at)
+
+    def test_unfurl_skips_only_invalid_registry_versions(self):
+        impact = ImpactedPackage(
+            base_purl="pkg:pypi/paramiko",
+            affecting_vers="vers:pypi/>=1.5.1|<2.0.9",
+        )
+        logger = Mock()
+        result = get_affected_purls(
+            ["1.5.1", "0.1-bulbasaur", "2.0.0", "2.0.9", "0.9-eevee"], impact, logger
+        )
+        self.assertCountEqual([p.version for p in result], ["1.5.1", "2.0.0"])
+        logger.assert_called_once_with(
+            "Skipped 2 invalid versions for pkg:pypi/paramiko",
+            level=logging.WARNING,
+        )
+
+    def test_unfurl_all_registry_versions_invalid(self):
+        impact = ImpactedPackage(
+            base_purl="pkg:pypi/paramiko",
+            affecting_vers="vers:pypi/<2.0.9",
+        )
+        self.assertEqual(get_affected_purls(["0.1-bulbasaur"], impact, Mock()), [])
 
     @patch("vulnerabilities.pipelines.v2_improvers.unfurl_version_range.get_purl_versions")
     def test_affecting_version_range_unfurl(self, mock_fetch):
