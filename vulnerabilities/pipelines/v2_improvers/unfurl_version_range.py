@@ -73,6 +73,17 @@ class UnfurlVersionRangePipeline(VulnerableCodePipeline):
             total_iterations=impacted_packages_count, progress_step=5, logger=self.log
         )
         for impact in progress.iter(impacted_packages.iterator(chunk_size=chunk_size)):
+            if len(update_unfurl_date) >= update_batch_size:
+                cur_time = timezone.now()
+                ImpactedPackage.objects.filter(pk__in=update_unfurl_date).update(
+                    last_range_unfurl_at=cur_time
+                )
+                ImpactedPackage.objects.filter(pk__in=update_successful_unfurl_date).update(
+                    last_successful_range_unfurl_at=cur_time
+                )
+                update_unfurl_date.clear()
+                update_successful_unfurl_date.clear()
+
             update_unfurl_date.append(impact.pk)
             purl = PackageURL.from_string(impact.base_purl)
             if not impact.affecting_vers or not any(
@@ -102,17 +113,6 @@ class UnfurlVersionRangePipeline(VulnerableCodePipeline):
             )
             update_successful_unfurl_date.append(impact.pk)
             processed_impacted_packages_count += 1
-
-            if len(update_unfurl_date) > update_batch_size:
-                cur_time = timezone.now()
-                ImpactedPackage.objects.filter(pk__in=update_unfurl_date).update(
-                    last_range_unfurl_at=cur_time
-                )
-                ImpactedPackage.objects.filter(pk__in=update_successful_unfurl_date).update(
-                    last_successful_range_unfurl_at=cur_time
-                )
-                update_unfurl_date.clear()
-                update_successful_unfurl_date.clear()
 
         cur_time = timezone.now()
 

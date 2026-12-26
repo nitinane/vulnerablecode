@@ -12,6 +12,7 @@ from datetime import datetime
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import TestCase
 from django.utils import timezone
 from packageurl import PackageURL
@@ -166,3 +167,64 @@ class TestUnfurlVersionRangePipeline(TestCase):
         impact.save()
 
         self.assertEqual(1, impacted_package_qs().count())
+    def test_unfurl_timestamp_updates_respect_batch_size_for_exact_versions(self):
+        insert_advisory_v2(
+            advisory=self.advisory1,
+            pipeline_id="test_pipeline_v2",
+            logger=self.logger.write,
+            datasource_id="test",
+        )
+
+        advisory = AdvisoryV2.objects.get()
+        impact = advisory.impacted_packages.get()
+
+        impact.affecting_vers = "vers:npm/3.2.1"
+        impact.save(update_fields=["affecting_vers"])
+
+        ImpactedPackage.objects.bulk_create(
+            [
+                ImpactedPackage(
+                    advisory=advisory,
+                    base_purl=f"pkg:npm/test-package-{index}",
+                    affecting_vers="vers:npm/3.2.1",
+                )
+                for index in range(1000)
+            ]
+        )
+
+        self.assertEqual(1001, impacted_package_qs().count())
+
+        batch_sizes = []
+        table = connection.ops.quote_name(ImpactedPackage._meta.db_table)
+
+        def capture_updates(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+
+            if (
+                sql.lstrip().startswith(f"UPDATE {table}")
+                and "last_range_unfurl_at" in sql
+                and " IN (" in sql
+            ):
+                batch_sizes.append(context["cursor"].rowcount)
+
+            return result
+
+        with connection.execute_wrapper(capture_updates):
+            UnfurlVersionRangePipeline().execute()
+
+        self.assertTrue(batch_sizes)
+        self.assertEqual(1001, sum(batch_sizes))
+
+        self.assertEqual(
+            1001,
+            ImpactedPackage.objects.filter(
+                last_range_unfurl_at__isnull=False,
+                last_successful_range_unfurl_at__isnull=False,
+            ).count(),
+        )
+
+        self.assertLessEqual(
+            max(batch_sizes),
+            500,
+            f"Timestamp update exceeded batch size: {batch_sizes}",
+        )
