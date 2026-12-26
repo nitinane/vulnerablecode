@@ -167,6 +167,7 @@ class TestUnfurlVersionRangePipeline(TestCase):
         impact.save()
 
         self.assertEqual(1, impacted_package_qs().count())
+
     def test_unfurl_timestamp_updates_respect_batch_size_for_exact_versions(self):
         insert_advisory_v2(
             advisory=self.advisory1,
